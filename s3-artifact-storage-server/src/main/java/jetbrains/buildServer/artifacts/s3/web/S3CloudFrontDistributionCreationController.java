@@ -29,7 +29,6 @@ import jetbrains.buildServer.artifacts.s3.serialization.S3XmlSerializerFactory;
 import jetbrains.buildServer.controllers.ActionErrors;
 import jetbrains.buildServer.controllers.BaseFormXmlController;
 import jetbrains.buildServer.controllers.BasePropertiesBean;
-import jetbrains.buildServer.controllers.admin.projects.PluginPropertiesUtil;
 import jetbrains.buildServer.serverSide.IOGuard;
 import jetbrains.buildServer.serverSide.ProjectManager;
 import jetbrains.buildServer.serverSide.SProject;
@@ -136,8 +135,9 @@ public class S3CloudFrontDistributionCreationController extends BaseFormXmlContr
   @Override
   protected void doPost(@NotNull HttpServletRequest request, @NotNull HttpServletResponse response, @NotNull Element xmlResponse) {
     final BasePropertiesBean bean = new BasePropertiesBean(null);
-    PluginPropertiesUtil.bindPropertiesFromRequest(request, bean);
+    S3StoragePropertiesUtil.bindPropertiesWithoutDefaults(request, bean);
     Map<String, String> params = bean.getProperties();
+
     String projectId = request.getParameter("projectId");
 
     final ActionErrors errors = new ActionErrors();

@@ -25,6 +25,7 @@ import org.jmock.core.Constraint;
 import org.jmock.core.Invocation;
 import org.jmock.core.stub.CustomStub;
 import org.jmock.core.stub.DefaultResultStub;
+import org.mockito.Mockito;
 import org.testcontainers.DockerClientFactory;
 import org.testcontainers.containers.localstack.LocalStackContainer;
 import org.testcontainers.shaded.org.apache.commons.lang3.BooleanUtils;
@@ -359,10 +360,19 @@ public class S3CompatibleCleanupExtensionIntegrationTest extends BaseTestCase {
     projectManager.stubs().method("findProjectById").will(returnValue(project.proxy()));
 
     Mock projectConnectionCredentialsManager = mock(ProjectConnectionCredentialsManager.class);
-    AmazonS3Provider amazonS3Provider = new AmazonS3ProviderImpl((ProjectManager)projectManager.proxy(), (ProjectConnectionCredentialsManager)projectConnectionCredentialsManager.proxy());
+    AmazonS3Provider amazonS3Provider = new AmazonS3ProviderImpl((ProjectManager)projectManager.proxy(),
+                                                                 (ProjectConnectionCredentialsManager)projectConnectionCredentialsManager.proxy(),
+                                                                 createSecurityContextMock());
 
     return new S3CleanupExtension((ServerArtifactHelper)artifactHelper.proxy(), (ServerArtifactStorageSettingsProvider)settingsProvider.proxy(), serverPaths,
                                   (ProjectManager)projectManager.proxy(), amazonS3Provider);
+  }
+
+  private static @NotNull SecurityContextEx createSecurityContextMock() {
+    SecurityContextEx securityContext = Mockito.mock(SecurityContextEx.class);
+    Mockito.when(securityContext.runAsSystemUnchecked(Mockito.<SecurityContextEx.RunAsActionWithResult<?>>any()))
+           .then(invocation -> invocation.<SecurityContextEx.RunAsActionWithResult<?>>getArgument(0).run());
+    return securityContext;
   }
 
   @NotNull

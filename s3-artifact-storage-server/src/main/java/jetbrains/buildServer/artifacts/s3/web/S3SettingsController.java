@@ -9,6 +9,7 @@ import java.util.Map;
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
 import jetbrains.buildServer.ArtifactsConstants;
+import jetbrains.buildServer.artifacts.ArtifactStorageSettings;
 import jetbrains.buildServer.artifacts.s3.*;
 import jetbrains.buildServer.artifacts.s3.amazonClient.AmazonS3Provider;
 import jetbrains.buildServer.artifacts.s3.exceptions.InvalidSettingsException;
@@ -17,7 +18,6 @@ import jetbrains.buildServer.controllers.ActionErrors;
 import jetbrains.buildServer.controllers.BaseFormXmlController;
 import jetbrains.buildServer.controllers.BasePropertiesBean;
 import jetbrains.buildServer.serverSide.*;
-import jetbrains.buildServer.serverSide.auth.AccessChecker;
 import jetbrains.buildServer.serverSide.auth.AuthUtil;
 import jetbrains.buildServer.serverSide.connections.credentials.ConnectionCredentialsException;
 import jetbrains.buildServer.users.SUser;
@@ -36,20 +36,17 @@ public class S3SettingsController extends BaseFormXmlController {
 
   private final static Logger LOG = Logger.getInstance(S3SettingsController.class.getName());
   private static final String FAILED_TO_PROCESS_REQUEST_FORMAT = "Failed to process '%s' request: ";
-  private final Map<String, S3ClientResourceFetcher> myHandlers = new HashMap<>();
+  private final Map<String, S3ClientResourceFetcher<?>> myHandlers = new HashMap<>();
   private final ServerPaths myServerPaths;
   private final ProjectManager myProjectManager;
-  @NotNull private final AccessChecker myAccessChecker;
 
   public S3SettingsController(@NotNull final WebControllerManager manager,
                               @NotNull final PluginDescriptor descriptor,
                               @NotNull final ServerPaths serverPaths,
                               @NotNull final AmazonS3Provider amazonS3Provider,
-                              @NotNull final ProjectManager projectManager,
-                              @NotNull final AccessChecker accessChecker) {
+                              @NotNull final ProjectManager projectManager) {
     myServerPaths = serverPaths;
     myProjectManager = projectManager;
-    myAccessChecker = accessChecker;
     final String path = descriptor.getPluginResourcesPath(S3Constants.S3_SETTINGS_PATH + ".html");
     manager.registerController(path, this);
     myHandlers.put("buckets", new ListBucketsResourceFetcher(amazonS3Provider));
@@ -95,6 +92,10 @@ public class S3SettingsController extends BaseFormXmlController {
             final SProjectFeatureDescriptor storageFeature = project.findFeatureById(settingsId);
             if (storageFeature != null) {
               final Map<String, String> properties = storageFeature.getParameters();
+              if (properties.containsKey(ArtifactStorageSettings.STORAGE_FEATURE_ID)) {
+                throw new ConnectionCredentialsException("Storage feature parameters must not contain " + ArtifactStorageSettings.STORAGE_FEATURE_ID);
+              }
+
               xmlResponse.addContent(IOGuard.allowNetworkCall(() -> handler.fetchCurrentValueAsElement(properties, project.getProjectId())));
             } else {
               errors.addError(resource, "Failed to find storage with id: " + settingsId);

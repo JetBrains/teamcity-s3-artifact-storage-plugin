@@ -2,11 +2,11 @@ package jetbrains.buildServer.artifacts.s3.amazonClient.impl;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.intellij.openapi.util.Pair;
 import java.net.URI;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
-import com.intellij.openapi.util.Pair;
 import java.util.concurrent.ExecutionException;
 import jetbrains.buildServer.artifacts.ArtifactStorageSettings;
 import jetbrains.buildServer.artifacts.s3.CachingSocketFactory;
@@ -42,35 +42,34 @@ import software.amazon.awssdk.http.apache.ApacheHttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.cloudfront.CloudFrontClient;
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.S3ClientBuilder;
 import software.amazon.awssdk.services.s3.S3Configuration;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 import static jetbrains.buildServer.artifacts.s3.S3Constants.S3_ENABLE_ACCELERATE_MODE;
-import static jetbrains.buildServer.artifacts.s3.S3Util.disablePathStyleAccess;
-import static jetbrains.buildServer.artifacts.s3.S3Util.extractRegionIfMalformedHeaderException;
-import static jetbrains.buildServer.artifacts.s3.S3Util.isAccelerateModeEnabled;
-import static jetbrains.buildServer.artifacts.s3.S3Util.patchAWSClientsSsl;
-import static jetbrains.buildServer.artifacts.s3.S3Util.TRANSFER_ACC_ERROR_PATTERN;
+import static jetbrains.buildServer.artifacts.s3.S3Util.*;
 import static jetbrains.buildServer.clouds.amazon.connector.utils.parameters.AwsCommonParameters.SSL_CERT_DIRECTORY_PARAM;
 
 public class AmazonS3ProviderImpl implements AmazonS3Provider {
-  private final String S3_SIGNER_TYPE = "AWSS3V4SignerType";
-  private final String CACHE_EXPIRATION_TIMEOUT = "teamcity.internal.storage.s3.correctSettingsCache.expirationTimeoutInHours";
-  private final String ENABLE_CACHE = "teamcity.internal.storage.s3.correctSettingsCache.enable";
+  private final static String S3_SIGNER_TYPE = "AWSS3V4SignerType";
+  private final static String CACHE_EXPIRATION_TIMEOUT = "teamcity.internal.storage.s3.correctSettingsCache.expirationTimeoutInHours";
+  private final static String ENABLE_CACHE = "teamcity.internal.storage.s3.correctSettingsCache.enable";
+  final static String RELAX_STORAGE_ID_CHECK = "teamcity.internal.storage.s3.parentStorage.relaxStorageIdCheckUnsafe";
 
   private final ProjectManager myProjectManager;
   private final ProjectConnectionCredentialsManager myProjectConnectionCredentialsManager;
+  private final SecurityContextEx mySecurityContext;
   private final Cache<Pair<String, String>, Map<String, String>> myCorrectedSettings = CacheBuilder.newBuilder()
                                                                                                    .expireAfterAccess(TeamCityProperties.getInteger(CACHE_EXPIRATION_TIMEOUT, 24)
                                                                                                      , java.util.concurrent.TimeUnit.HOURS)
                                                                                                    .build();
 
   public AmazonS3ProviderImpl(@NotNull final ProjectManager projectManager,
-                              @NotNull final ProjectConnectionCredentialsManager projectConnectionCredentialsManager) {
+                              @NotNull final ProjectConnectionCredentialsManager projectConnectionCredentialsManager,
+                              @NotNull final SecurityContextEx securityContext) {
     myProjectManager = projectManager;
     myProjectConnectionCredentialsManager = projectConnectionCredentialsManager;
+    mySecurityContext = securityContext;
   }
 
   @Nullable
@@ -480,21 +479,70 @@ public class AmazonS3ProviderImpl implements AmazonS3Provider {
     }
 
     // TW-94823 Subprojects might use this connection and require access to the credentials
-    if (isConnectionDefinedInParent(project, s3Settings)) {
+    if (isConnectionDefinedInParentStorageProject(project, linkedAwsConnectionId, s3Settings)) {
       additionalParameters.put(AwsCloudConnectorConstants.ALLOWED_IN_SUBPROJECTS_PARAM, "true");
     }
 
     return myProjectConnectionCredentialsManager.requestConnectionCredentials(project, linkedAwsConnectionId, additionalParameters);
   }
 
-  private boolean isConnectionDefinedInParent(@NotNull SProject project, @NotNull Map<String, String> s3Settings) {
+  /**
+   * The storage feature id in the settings may come from a web request, so it is not trusted (TW-104643).
+   * The connection is considered shared with subprojects only when the storage feature is found in an ancestor project,
+   * its stored settings link the requested connection, and the connection is defined in the same project as the storage.
+   */
+  private boolean isConnectionDefinedInParentStorageProject(@NotNull SProject project,
+                                                            @NotNull String linkedAwsConnectionId,
+                                                            @NotNull Map<String, String> s3Settings) {
     final String featureId = s3Settings.get(ArtifactStorageSettings.STORAGE_FEATURE_ID);
     if (StringUtils.isBlank(featureId)) {
       return false;
     }
 
-    // Search only finds own features
-    final SProjectFeatureDescriptor s3FeatureDescriptor = project.findFeatureById(featureId);
-    return s3FeatureDescriptor == null;
+    final SProjectFeatureDescriptor storageFeature = findStorageFeatureUpwards(project, featureId);
+    if (storageFeature == null || project.getProjectId().equals(storageFeature.getProjectId())) {
+      return false;
+    }
+
+    if (TeamCityProperties.getBoolean(RELAX_STORAGE_ID_CHECK)) {
+      return true;
+    }
+
+    final String storedConnectionId = ParamUtil.getLinkedAwsConnectionId(storageFeature.getParameters());
+    if (StringUtils.isBlank(storedConnectionId)) {
+      return false;
+    }
+
+    // The current user (e.g. a build under strict build authentication) may have no permission to view the storage project
+    return mySecurityContext.runAsSystemUnchecked(() -> {
+      final SProject storageProject = myProjectManager.findProjectById(storageFeature.getProjectId());
+      if (storageProject == null) {
+        return false;
+      }
+
+      if (!linkedAwsConnectionId.equals(storedConnectionId) &&
+          !linkedAwsConnectionId.equals(storageProject.getValueResolver().resolve(storedConnectionId).getResult())) {
+        return false;
+      }
+
+      // Search only finds own features, i.e. test that connection is defined in the storage feature project
+      SProjectFeatureDescriptor connection = storageProject.findFeatureById(linkedAwsConnectionId);
+      if (connection != null && ParamUtil.isAwsConnectionFeature(connection)) {
+        return true;
+      }
+
+      // Here we have different projects for the connection and for the storage feature
+      // Connection may or may not have 'ALLOWED_IN_SUBPROJECTS_PARAM' option
+      return false;
+    });
+  }
+
+  @Nullable
+  private static SProjectFeatureDescriptor findStorageFeatureUpwards(@NotNull SProject project, @NotNull String featureId) {
+    return project.getAvailableFeaturesOfType(ArtifactStorageSettings.STORAGE_FEATURE_TYPE)
+                  .stream()
+                  .filter(fd -> featureId.equals(fd.getId()))
+                  .findFirst()
+                  .orElse(null);
   }
 }
