@@ -35,6 +35,9 @@ dependencies {
 
     testImplementation "org.testcontainers:localstack:1.21.3"
     agent project(path: ':s3-artifact-storage-agent', configuration: 'plugin')
+    server(project(':s3-artifact-storage-browser')) {
+      transitive = false
+    }
     server group: 'commons-codec', name: 'commons-codec', version: '1.13'
     testImplementation("org.jetbrains.teamcity.plugins:aws-core-common:$awsCoreVersion") {
       changing = true

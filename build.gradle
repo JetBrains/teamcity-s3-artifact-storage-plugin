@@ -42,13 +42,13 @@ allprojects {
   project.repositories.clear()
 
   repositories {
-    mavenLocal()
     if (localRepo) {
       maven {
         name = "local-teamcity-artifacts"
         url "file:///${localRepo}"
       }
     }
+    mavenLocal()
     maven { url "https://repo.labs.intellij.net/teamcity" }
     maven { url "https://download.jetbrains.com/teamcity-repository" }
     maven { url "https://repo.labs.intellij.net/teamcity" }

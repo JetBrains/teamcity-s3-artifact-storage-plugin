@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import jetbrains.buildServer.artifacts.ArtifactStorageSettings;
 import jetbrains.buildServer.artifacts.s3.CachingSocketFactory;
 import jetbrains.buildServer.artifacts.s3.amazonClient.AmazonS3Provider;
@@ -32,6 +33,7 @@ import org.apache.http.conn.socket.ConnectionSocketFactory;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.auth.signer.AwsS3V4Signer;
 import software.amazon.awssdk.awscore.defaultsmode.DefaultsMode;
@@ -51,10 +53,17 @@ import static jetbrains.buildServer.artifacts.s3.S3Util.*;
 import static jetbrains.buildServer.clouds.amazon.connector.utils.parameters.AwsCommonParameters.SSL_CERT_DIRECTORY_PARAM;
 
 public class AmazonS3ProviderImpl implements AmazonS3Provider {
-  private final static String S3_SIGNER_TYPE = "AWSS3V4SignerType";
-  private final static String CACHE_EXPIRATION_TIMEOUT = "teamcity.internal.storage.s3.correctSettingsCache.expirationTimeoutInHours";
-  private final static String ENABLE_CACHE = "teamcity.internal.storage.s3.correctSettingsCache.enable";
-  final static String RELAX_STORAGE_ID_CHECK = "teamcity.internal.storage.s3.parentStorage.relaxStorageIdCheckUnsafe";
+  private static final String S3_SIGNER_TYPE = "AWSS3V4SignerType";
+  private static final String CACHE_EXPIRATION_TIMEOUT = "teamcity.internal.storage.s3.correctSettingsCache.expirationTimeoutInHours";
+  private static final String ENABLE_CACHE = "teamcity.internal.storage.s3.correctSettingsCache.enable";
+  static final String RELAX_STORAGE_ID_CHECK = "teamcity.internal.storage.s3.parentStorage.relaxStorageIdCheckUnsafe";
+
+  public static final String REFRESH_CREDENTIALS_PARAM = "storage.s3.refreshCredentials";
+  private static final String CREDENTIALS_REFRESH_INTERVAL_PROPERTY = "teamcity.storage.s3.credentialsRefreshInterval";
+  private static final long DEFAULT_CREDENTIALS_REFRESH_INTERVAL_MILLIS = TimeUnit.MINUTES.toMillis(10);
+
+  // Copy from AwsConnBuildFeatureParams, available from 2026.2 only
+  static final String DISABLE_CACHE_PROPERTY = "teamcity.internal.aws.connection.disableCache";
 
   private final ProjectManager myProjectManager;
   private final ProjectConnectionCredentialsManager myProjectConnectionCredentialsManager;
@@ -279,12 +288,28 @@ public class AmazonS3ProviderImpl implements AmazonS3Provider {
           .putAdvancedOption(SdkAdvancedClientOption.SIGNER, AwsS3V4Signer.create())
           .build()
       )
-      .credentialsProvider(awsConnectionCredentials.toAWSCredentialsProvider())
+      .credentialsProvider(createCredentialsProvider(awsConnectionCredentials, s3Settings, projectId))
       .serviceConfiguration(
         builder -> builder.accelerateModeEnabled(isAccelerateModeEnabled(s3Settings))
         .pathStyleAccessEnabled(!disablePathStyleAccess(s3Settings))
       )
       .build();
+  }
+
+  @NotNull
+  private AwsCredentialsProvider createCredentialsProvider(@NotNull AwsConnectionCredentials initialCredentials,
+                                                           @NotNull Map<String, String> s3Settings,
+                                                           @NotNull String projectId) throws ConnectionCredentialsException {
+    if (!Boolean.parseBoolean(s3Settings.get(REFRESH_CREDENTIALS_PARAM))) {
+      return initialCredentials.toAWSCredentialsProvider();
+    }
+    final long refreshIntervalMillis = TeamCityProperties.getIntervalMilliseconds(CREDENTIALS_REFRESH_INTERVAL_PROPERTY, DEFAULT_CREDENTIALS_REFRESH_INTERVAL_MILLIS);
+    final Map<String, String> credentialsSettings = new HashMap<>(s3Settings);
+    // The connection cache hands out a session until 1 second before it expires; a new session lasts at least 15 minutes
+    credentialsSettings.put(DISABLE_CACHE_PROPERTY, Boolean.TRUE.toString());
+    final RefreshingCredentialsProvider.CredentialsFetcher fetcher =
+      () -> getAwsConnectionCredentials(credentialsSettings, projectId).toAWSCredentialsProvider().resolveCredentials();
+    return new RefreshingCredentialsProvider(fetcher.fetch(), refreshIntervalMillis, fetcher);
   }
 
   private <T, E extends Exception> T withCloudFrontClient(@NotNull final Map<String, String> params,
@@ -476,6 +501,10 @@ public class AmazonS3ProviderImpl implements AmazonS3Provider {
     String storageFeatureId = s3Settings.get(ArtifactStorageSettings.STORAGE_FEATURE_ID);
     if (storageFeatureId != null) {
       additionalParameters.put(ArtifactStorageSettings.STORAGE_FEATURE_ID, storageFeatureId);
+    }
+
+    if (Boolean.parseBoolean(s3Settings.get(DISABLE_CACHE_PROPERTY))) {
+      additionalParameters.put(DISABLE_CACHE_PROPERTY, Boolean.TRUE.toString());
     }
 
     // TW-94823 Subprojects might use this connection and require access to the credentials
